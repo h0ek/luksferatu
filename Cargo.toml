@@ -1,0 +1,26 @@
+[package]
+name = "luksferatu"
+version = "0.9.9"
+edition = "2021"
+license = "MIT"
+description = "Manage encrypted LUKS container files on Linux"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.9" }
+zbus = "5"
+ksni = { version = "0.3", features = ["blocking"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+libc = "0.2"
+ureq = { version = "2.12", features = ["json"] }
+semver = "1"
+tempfile = "3"
+anyhow = "1"
+
+[dev-dependencies]
+zbus = { version = "5", features = ["p2p"] }
+
+[profile.release]
+strip = true
+lto = "thin"

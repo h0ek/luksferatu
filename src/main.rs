@@ -8,7 +8,6 @@ mod keyfile;
 mod luks;
 mod session;
 mod tray;
-mod update;
 
 use backend::State;
 use config::{Config, HeaderBackup, Profile};
@@ -26,8 +25,6 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const APP_ID: &str = "io.github.h0ek.Luksferatu";
-
-type PendingUpdate = (update::PreparedUpdate, Vec<Profile>);
 
 #[derive(Default, PartialEq, Eq)]
 struct AccessDiagnostics {
@@ -77,10 +74,6 @@ impl AccessDiagnostics {
     }
 }
 
-thread_local! {
-    static PENDING_UPDATE: RefCell<Option<PendingUpdate>> = const { RefCell::new(None) };
-}
-
 struct Ui {
     window: ApplicationWindow,
     list: GtkBox,
@@ -105,7 +98,6 @@ struct Ui {
     refreshing: Cell<bool>,
     tray_refreshing: Cell<bool>,
     generation: Cell<u64>,
-    checking_updates: Cell<bool>,
     host: Cell<bool>,
     tray: RefCell<Option<ksni::blocking::Handle<tray::ContainerTray>>>,
     tray_sender: mpsc::Sender<tray::Action>,
@@ -130,11 +122,11 @@ fn message(window: &impl IsA<gtk::Window>, title: &str, body: &str) {
     dialog.present();
 }
 
-fn open_external(window: &ApplicationWindow, title: &'static str, target: host::DesktopTarget) {
+fn open_directory(window: &ApplicationWindow, title: &'static str, directory: PathBuf) {
     let window = window.downgrade();
     let failed = window.clone();
     background(
-        move || host::open_desktop(target),
+        move || host::open_desktop(&directory),
         move |result| match result {
             Ok(child) => {
                 glib::child_watch_add_local(
@@ -910,11 +902,7 @@ fn render(ui: &Rc<Ui>) {
             let directory = directory.clone();
             let window = ui.window.clone();
             open.connect_clicked(move |_| {
-                open_external(
-                    &window,
-                    "Cannot open directory",
-                    host::DesktopTarget::Directory(directory.clone()),
-                );
+                open_directory(&window, "Cannot open directory", directory.clone());
             });
         }
         let edit = Button::with_label("Edit settings");
@@ -3039,160 +3027,6 @@ fn container_dialog(ui: &Rc<Ui>, create: bool) {
     dialog.present();
 }
 
-fn ensure_closed(profiles: &[Profile]) -> anyhow::Result<()> {
-    let states = backend::statuses(profiles);
-    if states.len() != profiles.len() || states.iter().any(|state| !matches!(state, State::Closed))
-    {
-        anyhow::bail!("Unmount and lock all managed containers before updating.");
-    }
-    Ok(())
-}
-
-fn start_update(ui: &Rc<Ui>, release: update::Available) {
-    if ui.busy.get() {
-        message(
-            &ui.window,
-            "Update",
-            "Wait for the current operation to finish.",
-        );
-        return;
-    }
-    set_busy(ui, true, "Downloading and verifying signed update…");
-    let profiles = ui.config.borrow().profiles.clone();
-    let target = ui.clone();
-    let failed = ui.clone();
-    background(
-        move || {
-            ensure_closed(&profiles)?;
-            let prepared = update::prepare(release)?;
-            ensure_closed(&profiles)?;
-            Ok::<_, anyhow::Error>((prepared, profiles))
-        },
-        move |result| match result {
-            Ok(prepared) => {
-                if let Some(app) = target.window.application() {
-                    if let Some(handle) = target.tray.borrow_mut().take() {
-                        let _ = handle.shutdown();
-                    }
-                    PENDING_UPDATE.with(|pending| *pending.borrow_mut() = Some(prepared));
-                    app.quit();
-                } else {
-                    set_busy(&target, false, "Update canceled");
-                    refresh(&target);
-                }
-            }
-            Err(error) => {
-                set_busy(&target, false, "Update failed");
-                message(&target.window, "Update failed", &error.to_string());
-                refresh(&target);
-            }
-        },
-        move || {
-            set_busy(&failed, false, "Update failed");
-            message(
-                &failed.window,
-                "Update failed",
-                "The update worker stopped unexpectedly.",
-            );
-            refresh(&failed);
-        },
-    );
-}
-
-fn check_update(ui: &Rc<Ui>, manual: bool) {
-    if ui.busy.get() {
-        return;
-    }
-    if ui.checking_updates.replace(true) {
-        if manual {
-            message(
-                &ui.window,
-                "Update check",
-                "An update check is already running.",
-            );
-        }
-        return;
-    }
-    let target = ui.clone();
-    let failed = ui.clone();
-    background(
-        update::check,
-        move |result| {
-            target.checking_updates.set(false);
-            if target.busy.get() {
-                return;
-            }
-            match result {
-                Ok(Some(release)) => {
-                    let dialog = Dialog::builder()
-                        .transient_for(&target.window)
-                        .modal(true)
-                        .title("Update available")
-                        .default_width(480)
-                        .build();
-                    let content = dialog.content_area();
-                    margins(&content, 18);
-                    content.set_spacing(12);
-                    let label = Label::new(Some(&format!(
-                        "Version {} is available on GitHub.",
-                        release.version
-                    )));
-                    label.set_wrap(true);
-                    content.append(&label);
-                    dialog.add_button("Later", ResponseType::Cancel);
-                    dialog.add_button("Open releases", ResponseType::Other(1));
-                    let consent = CheckButton::with_label(
-                        "I manage this AppImage directly, not through an AppImage manager.",
-                    );
-                    if update::install_available(&release) {
-                        content.append(&consent);
-                        let install = dialog.add_button("Update and restart", ResponseType::Accept);
-                        install.set_sensitive(false);
-                        consent
-                            .connect_toggled(move |check| install.set_sensitive(check.is_active()));
-                    } else {
-                        let note = Label::new(Some("In-app installation is unavailable for this build or release. Use GitHub or your AppImage manager."));
-                        note.set_wrap(true);
-                        content.append(&note);
-                    }
-                    let target = target.clone();
-                    dialog.connect_response(move |d, response| {
-                        let accepted = consent.is_active();
-                        d.close();
-                        if response == ResponseType::Other(1) {
-                            open_external(
-                                &target.window,
-                                "Cannot open releases",
-                                host::DesktopTarget::Url(update::RELEASES),
-                            );
-                        } else if response == ResponseType::Accept && accepted {
-                            start_update(&target, release.clone());
-                        }
-                    });
-                    dialog.present();
-                }
-                Ok(None) if manual => message(
-                    &target.window,
-                    "Updates",
-                    "You are using the latest stable version.",
-                ),
-                Err(error) if manual => message(&target.window, "Update check", &error.to_string()),
-                _ => {}
-            }
-        },
-        move || {
-            failed.checking_updates.set(false);
-            if manual {
-                message(
-                    &failed.window,
-                    "Update check",
-                    "The update worker stopped unexpectedly.",
-                );
-            }
-        },
-    );
-}
-
 fn settings(ui: &Rc<Ui>) {
     let current = ui.config.borrow().settings.clone();
     let dialog = Dialog::builder()
@@ -3207,7 +3041,6 @@ fn settings(ui: &Rc<Ui>) {
     let tray = CheckButton::with_label("Show tray icon");
     let close = CheckButton::with_label("Close window to tray");
     let minimize = CheckButton::with_label("Minimize window to tray");
-    let updates = CheckButton::with_label("Check for updates at startup");
     let autostart = CheckButton::with_label("Start at login");
     let startup_state = autostart::status();
     autostart.set_active(startup_state.as_ref().is_ok_and(|value| *value));
@@ -3226,7 +3059,6 @@ fn settings(ui: &Rc<Ui>) {
     tray.connect_toggled(move |button| {
         startup_option.set_sensitive(button.is_active() && autostart_option.is_active() && host)
     });
-    let check = Button::with_label("Check for updates now");
     let note = Label::new(Some(if ui.host.get() {
         "StatusNotifierItem host detected."
     } else {
@@ -3239,7 +3071,6 @@ fn settings(ui: &Rc<Ui>) {
     tray.set_active(current.tray);
     close.set_active(current.close_to_tray);
     minimize.set_active(current.minimize_to_tray);
-    updates.set_active(current.check_updates);
     tray.set_sensitive(ui.host.get());
     close.set_sensitive(ui.host.get() && current.tray);
     minimize.set_sensitive(ui.host.get() && current.tray);
@@ -3254,8 +3085,6 @@ fn settings(ui: &Rc<Ui>) {
         tray.clone().upcast(),
         close.clone().upcast(),
         minimize.clone().upcast(),
-        updates.clone().upcast(),
-        check.clone().upcast(),
     ] {
         content.append(&widget);
     }
@@ -3294,8 +3123,6 @@ fn settings(ui: &Rc<Ui>) {
     session_note.set_wrap(true);
     session_note.set_xalign(0.0);
     content.append(&session_note);
-    let target = ui.clone();
-    check.connect_clicked(move |_| check_update(&target, true));
     dialog.add_button("Cancel", ResponseType::Cancel);
     dialog.add_button("Save", ResponseType::Accept);
     let target = ui.clone();
@@ -3305,7 +3132,6 @@ fn settings(ui: &Rc<Ui>) {
             config.settings.tray = tray.is_active();
             config.settings.close_to_tray = close.is_active();
             config.settings.minimize_to_tray = minimize.is_active();
-            config.settings.check_updates = updates.is_active();
             config.settings.start_hidden = start_hidden.is_active();
             let new_minutes = minutes.value_as_int().clamp(1, 1440) as u32;
             let changed_timer = config.settings.auto_lock != automatic.is_active()
@@ -3464,7 +3290,6 @@ fn build(app: &Application, from_login: bool) {
     root.append(&footer);
     window.set_child(Some(&root));
     let (sender, receiver) = mpsc::channel();
-    let startup_updates = config.settings.check_updates;
     let startup_tray_pending = from_login && config.settings.start_hidden && config.settings.tray;
     if let Err(error) = autostart::refresh_existing() {
         eprintln!("Autostart: {error:#}");
@@ -3493,7 +3318,6 @@ fn build(app: &Application, from_login: bool) {
         refreshing: Cell::new(false),
         tray_refreshing: Cell::new(false),
         generation: Cell::new(0),
-        checking_updates: Cell::new(false),
         host: Cell::new(false),
         tray: RefCell::new(None),
         tray_sender: sender,
@@ -3582,9 +3406,6 @@ fn build(app: &Application, from_login: bool) {
     render(&ui);
     sync_tray(&ui);
     refresh(&ui);
-    if startup_updates {
-        check_update(&ui, false);
-    }
 }
 
 fn main() -> glib::ExitCode {
@@ -3605,23 +3426,11 @@ fn main() -> glib::ExitCode {
             .nth(1)
             .is_some_and(|argument| argument == "--autostart");
     app.connect_activate(move |app| build(app, from_login));
-    let result = if from_login {
+    if from_login {
         app.run_with_args(&["luksferatu"])
     } else {
         app.run()
-    };
-    drop(app);
-    let pending = PENDING_UPDATE.with(|pending| pending.borrow_mut().take());
-    if let Some((pending, profiles)) = pending {
-        if let Err(error) = pending.install_and_restart(|| {
-            ensure_closed(&profiles)?;
-            ensure_closed(&Config::load()?.profiles)
-        }) {
-            eprintln!("Update failed: {error:#}");
-            return glib::ExitCode::FAILURE;
-        }
     }
-    result
 }
 
 #[cfg(test)]

@@ -1615,15 +1615,7 @@ pub fn diagnostics() -> String {
         "cryptsetup: {}",
         crate::luks::tool_version().unwrap_or_else(|error| format!("{error:#}"))
     ));
-    for program in [
-        "mkfs.ext4",
-        "e2fsck",
-        "resize2fs",
-        "xdg-open",
-        "minisign",
-        "sha256sum",
-        "timeout",
-    ] {
+    for program in ["mkfs.ext4", "e2fsck", "resize2fs", "xdg-open", "timeout"] {
         let detail = crate::host::system_tool(program)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "Not found in the standard system directories".into());

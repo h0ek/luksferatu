@@ -1,0 +1,6 @@
+ARG RUST_VERSION=1.100.0
+FROM docker.io/library/rust:${RUST_VERSION}-bookworm
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgtk-4-dev libglib2.0-dev pkg-config desktop-file-utils python3 binutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add rust-docs

@@ -76,8 +76,6 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub start_hidden: bool,
-    #[serde(rename = "check_updates_on_startup")]
-    pub check_updates: bool,
 }
 
 impl Settings {
@@ -97,7 +95,6 @@ impl Default for Settings {
             close_to_tray: false,
             minimize_to_tray: false,
             start_hidden: false,
-            check_updates: false,
         }
     }
 }
@@ -337,18 +334,21 @@ mod tests {
     }
 
     #[test]
-    fn release_checks_require_opt_in() {
-        assert!(!Settings::default().check_updates);
-        assert!(!Settings::default().auto_lock);
-        assert!(!Settings::default().lock_on_screen);
-        assert!(!Settings::default().lock_on_sleep);
-        assert_eq!(Settings::default().lock_minutes(), 15);
-        let old: Settings = serde_json::from_str(r#"{"check_updates":true}"#).unwrap();
-        assert!(!old.check_updates);
-        assert!(!old.lock_on_screen && !old.lock_on_sleep);
-        let current: Settings =
-            serde_json::from_str(r#"{"check_updates_on_startup":true}"#).unwrap();
-        assert!(current.check_updates);
+    fn obsolete_update_settings_do_not_change_lock_or_tray_settings() {
+        let defaults = Settings::default();
+        assert!(!defaults.auto_lock && !defaults.lock_on_screen && !defaults.lock_on_sleep);
+        assert_eq!(defaults.lock_minutes(), 15);
+        let settings: Settings = serde_json::from_str(
+            r#"{"check_updates":true,"check_updates_on_startup":true,"tray":false,"auto_lock":true,"auto_lock_minutes":30}"#,
+        )
+        .unwrap();
+        assert!(!settings.tray);
+        assert!(settings.auto_lock);
+        assert_eq!(settings.lock_minutes(), 30);
+        assert!(!settings.lock_on_screen && !settings.lock_on_sleep);
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("check_updates").is_none());
+        assert!(saved.get("check_updates_on_startup").is_none());
     }
 
     #[test]

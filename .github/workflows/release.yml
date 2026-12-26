@@ -1,4 +1,4 @@
-name: AppImage release
+name: Native release
 
 on:
   push:
@@ -13,23 +13,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
   build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    env:
-      LUKSFERATU_RELEASE_PUBLIC_KEY: ${{ vars.LUKSFERATU_RELEASE_PUBLIC_KEY }}
+    needs: check
+    runs-on: ubuntu-24.04
+    container: rust:1.100.0-bookworm
+    timeout-minutes: 30
     outputs:
       asset: ${{ steps.package.outputs.asset }}
       sha256: ${{ steps.package.outputs.sha256 }}
-      source_asset: ${{ steps.package.outputs.source_asset }}
-      source_sha256: ${{ steps.package.outputs.source_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Validate release tag and configuration
+      - name: Install Debian build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential pkg-config libgtk-4-dev libglib2.0-dev binutils desktop-file-utils python3
+          rustup component add rust-docs
+      - name: Validate release tag
         shell: bash
         run: |
           set -euo pipefail
@@ -39,122 +43,58 @@ jobs:
             printf 'Pre-1.0 versions are local validation builds only.\n' >&2
             exit 1
           fi
-          [[ "$LUKSFERATU_RELEASE_PUBLIC_KEY" =~ ^RW[A-Za-z0-9+/=]{54}$ ]]
-          test -f Cargo.lock
-          runtime_digest="$(awk '$1 == "runtime" { print $2 }' packaging/tools.lock)"
-          runtime_source="packaging/runtime/$runtime_digest/source.lock"
-          if [[ ! -s "$runtime_source" ]]; then
-            printf 'Missing reviewed runtime source pin at %s.\n' "$runtime_source" >&2
-            exit 1
-          fi
-      - name: Install build dependencies
-        run: |
-          sed -n 's/^deb /deb-src /p' /etc/apt/sources.list | sudo tee /etc/apt/sources.list.d/luksferatu-source.list >/dev/null
-          test -s /etc/apt/sources.list.d/luksferatu-source.list
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libglib2.0-dev libgdk-pixbuf-2.0-dev libgdk-pixbuf2.0-bin librsvg2-common adwaita-icon-theme desktop-file-utils pkg-config patchelf file curl binutils
-          version="$(cat packaging/rust-version)"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --component rust-src --component rust-docs
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "$version" >> "$GITHUB_ENV"
-      - name: Check and test
-        run: |
-          cargo fmt --check
-          cargo check --locked
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-      - name: Download verified packaging tools
-        shell: bash
-        run: bash packaging/fetch-tools.sh "$RUNNER_TEMP/luksferatu-tools"
-      - name: Build AppImage
+      - name: Build and verify native archive
         id: package
         shell: bash
         run: |
           set -euo pipefail
-          export LINUXDEPLOY="$RUNNER_TEMP/luksferatu-tools/linuxdeploy"
-          export APPIMAGETOOL="$RUNNER_TEMP/luksferatu-tools/appimagetool"
-          export APPIMAGE_RUNTIME="$RUNNER_TEMP/luksferatu-tools/runtime"
-          bash packaging/build-appimage.sh
-          asset="luksferatu-${GITHUB_REF_NAME}-x86_64.AppImage"
-          digest="$(sha256sum "dist/$GITHUB_REF_NAME/$asset" | cut -d ' ' -f 1)"
-          source_asset="luksferatu-${GITHUB_REF_NAME}-corresponding-source.tar.gz"
-          source_digest="$(sha256sum "dist/$GITHUB_REF_NAME/$source_asset" | cut -d ' ' -f 1)"
-          [[ "$digest" =~ ^[a-f0-9]{64}$ && "$source_digest" =~ ^[a-f0-9]{64}$ ]]
-          printf 'asset=%s\nsha256=%s\nsource_asset=%s\nsource_sha256=%s\n' "$asset" "$digest" "$source_asset" "$source_digest" >> "$GITHUB_OUTPUT"
+          bash packaging/build-native.sh
+          asset="luksferatu-${GITHUB_REF_NAME}-x86_64-linux.tar.gz"
+          cd "dist/$GITHUB_REF_NAME"
+          sha256sum --check --strict SHA256SUMS
+          read -r digest _ < SHA256SUMS
+          [[ "$digest" =~ ^[a-f0-9]{64}$ && -f "$asset" && ! -L "$asset" ]]
+          printf 'asset=%s\nsha256=%s\n' "$asset" "$digest" >> "$GITHUB_OUTPUT"
       - name: Retain verified build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: luksferatu-appimage
-          path: |
-            dist/${{ github.ref_name }}/${{ steps.package.outputs.asset }}
-            dist/${{ github.ref_name }}/${{ steps.package.outputs.source_asset }}
+          name: luksferatu-native
+          path: dist/${{ github.ref_name }}/${{ steps.package.outputs.asset }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
   release:
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: release
     permissions:
       contents: write
-    env:
-      LUKSFERATU_RELEASE_PUBLIC_KEY: ${{ vars.LUKSFERATU_RELEASE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install signing dependency
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
       - name: Download build artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: luksferatu-appimage
+          name: luksferatu-native
           path: dist
-      - name: Check transferred artifact
+      - name: Verify the transferred archive
         shell: bash
         env:
           EXPECTED_ASSET: ${{ needs.build.outputs.asset }}
           EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
-          EXPECTED_SOURCE: ${{ needs.build.outputs.source_asset }}
-          EXPECTED_SOURCE_SHA256: ${{ needs.build.outputs.source_sha256 }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$EXPECTED_ASSET" == "luksferatu-${GITHUB_REF_NAME}-x86_64.AppImage" ]]
-          [[ "$EXPECTED_SOURCE" == "luksferatu-${GITHUB_REF_NAME}-corresponding-source.tar.gz" ]]
+          [[ "$EXPECTED_ASSET" == "luksferatu-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" ]]
           [[ "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          [[ "$EXPECTED_SOURCE_SHA256" =~ ^[a-f0-9]{64}$ ]]
-          [[ "$LUKSFERATU_RELEASE_PUBLIC_KEY" =~ ^RW[A-Za-z0-9+/=]{54}$ ]]
           cd dist
           [[ -f "$EXPECTED_ASSET" && ! -L "$EXPECTED_ASSET" ]]
-          [[ -f "$EXPECTED_SOURCE" && ! -L "$EXPECTED_SOURCE" ]]
           printf '%s  %s\n' "$EXPECTED_SHA256" "$EXPECTED_ASSET" > SHA256SUMS
-          printf '%s  %s\n' "$EXPECTED_SOURCE_SHA256" "$EXPECTED_SOURCE" > SHA256SUMS.sources
-          sha256sum --check --strict SHA256SUMS SHA256SUMS.sources
-      - name: Sign and validate release assets
-        shell: bash
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.LUKSFERATU_RELEASE_SECRET_KEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          key="$(mktemp)"
-          trap 'rm -f -- "$key"' EXIT
-          test -n "$MINISIGN_SECRET_KEY"
-          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          unset MINISIGN_SECRET_KEY
-          cd dist
-          for manifest in SHA256SUMS SHA256SUMS.sources; do
-            minisign -S -s "$key" -m "$manifest" -x "$manifest.minisig" </dev/null
-            minisign -V -P "$LUKSFERATU_RELEASE_PUBLIC_KEY" -m "$manifest" -x "$manifest.minisig"
-          done
-          sha256sum --check --strict SHA256SUMS SHA256SUMS.sources
-      - name: Create signed release draft
+          sha256sum --check --strict SHA256SUMS
+      - name: Create release draft
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -165,8 +105,6 @@ jobs:
           [[ "$(git cat-file -t "$tag_ref")" == tag ]]
           git for-each-ref --format='%(contents)' "$tag_ref" > "$notes"
           grep -q '[^[:space:]]' "$notes"
-          asset="dist/luksferatu-${GITHUB_REF_NAME}-x86_64.AppImage"
-          source_asset="dist/luksferatu-${GITHUB_REF_NAME}-corresponding-source.tar.gz"
+          asset="dist/luksferatu-${GITHUB_REF_NAME}-x86_64-linux.tar.gz"
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file "$notes" \
-            "$asset" dist/SHA256SUMS dist/SHA256SUMS.minisig \
-            "$source_asset" dist/SHA256SUMS.sources dist/SHA256SUMS.sources.minisig
+            "$asset" dist/SHA256SUMS

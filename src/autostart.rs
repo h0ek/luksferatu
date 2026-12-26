@@ -124,14 +124,7 @@ pub fn status() -> Result<bool> {
 }
 
 fn executable() -> Result<PathBuf> {
-    let bundled = std::env::var_os("LUKSFERATU_APPIMAGE_BUNDLE").is_some();
-    let image = std::env::var_os("APPIMAGE").map(PathBuf::from);
-    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-    let path = if bundled || image.is_some() || appdir.is_some() {
-        persistent_image(image.as_deref(), appdir.as_deref())?
-    } else {
-        std::env::current_exe()?.canonicalize()?
-    };
+    let path = std::env::current_exe()?.canonicalize()?;
     let directory = host::trusted_parent(&path, false)
         .context("Autostart requires an executable in a trusted directory")?;
     let name = path.file_name().context("Missing executable filename")?;
@@ -145,20 +138,6 @@ fn executable() -> Result<PathBuf> {
         bail!("The executable is not a trusted regular executable file");
     }
     Ok(path)
-}
-
-fn persistent_image(image: Option<&Path>, appdir: Option<&Path>) -> Result<PathBuf> {
-    let image = image
-        .filter(|path| path.is_absolute())
-        .context("Launch the original AppImage file to configure autostart")?
-        .canonicalize()
-        .context("The original AppImage path is unavailable. Reopen the AppImage from its current location")?;
-    if let Some(appdir) = appdir {
-        if image.starts_with(appdir.canonicalize()?) {
-            bail!("Autostart requires the original AppImage outside the temporary bundle");
-        }
-    }
-    Ok(image)
 }
 
 fn exec_value(path: &Path) -> Result<String> {
@@ -273,13 +252,13 @@ mod tests {
     #[test]
     fn desktop_entry_quotes_an_executable_without_shell() {
         assert_eq!(
-            exec_value(Path::new("/home/user/My App.AppImage")).unwrap(),
-            "\"/home/user/My App.AppImage\""
+            exec_value(Path::new("/home/user/My App/luksferatu")).unwrap(),
+            "\"/home/user/My App/luksferatu\""
         );
         assert!(exec_value(Path::new("/home/user/my%F")).is_err());
         assert!(exec_value(Path::new("/home/user/a=b")).is_err());
         assert!(exec_value(Path::new("/home/user/a\nb")).is_err());
-        assert!(entry(Path::new("/home/user/AppImage"))
+        assert!(entry(Path::new("/home/user/luksferatu"))
             .unwrap()
             .contains(" --autostart\n"));
     }
@@ -291,7 +270,7 @@ mod tests {
         fs::write(&path, "[Desktop Entry]\nExec=other\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_owned(&path).is_err());
-        fs::write(&path, entry(Path::new("/home/user/AppImage")).unwrap()).unwrap();
+        fs::write(&path, entry(Path::new("/home/user/luksferatu")).unwrap()).unwrap();
         assert!(read_owned(&path).unwrap().is_some());
     }
 
@@ -317,7 +296,7 @@ mod tests {
     fn generated_desktop_entry_has_private_permissions() {
         let directory = host::private_tempdir(&std::env::temp_dir(), ".autostart-test-").unwrap();
         let dir = File::open(directory.path()).unwrap();
-        update_entry(&dir, Some(Path::new("/test/Example App.AppImage"))).unwrap();
+        update_entry(&dir, Some(Path::new("/test/Example App/luksferatu"))).unwrap();
         assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
         assert_eq!(
             fs::metadata(directory.path().join(NAME)).unwrap().mode() & 0o777,
@@ -330,7 +309,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join(NAME);
         let directory = File::open(root.path()).unwrap();
-        let old = "# Xfce settings\r\n[Desktop Entry]\r\nType=Application\r\nName=Luksferatu\r\nExec=/old.AppImage --autostart\r\nTryExec=/old.AppImage\r\nHidden = true\r\nDBusActivatable=true\r\nX-Luksferatu-Managed=true\r\nX-XFCE-Autostart-Override=true\r\n";
+        let old = "# Xfce settings\r\n[Desktop Entry]\r\nType=Application\r\nName=Luksferatu\r\nExec=/old-install/luksferatu --autostart\r\nTryExec=/old-install/luksferatu\r\nHidden = true\r\nDBusActivatable=true\r\nX-Luksferatu-Managed=true\r\nX-XFCE-Autostart-Override=true\r\n";
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -340,20 +319,24 @@ mod tests {
             .write_all(old.as_bytes())
             .unwrap();
         assert!(!entry_enabled(&read_owned(&path).unwrap().unwrap()).unwrap());
-        let image = root.path().join("Moved App.AppImage");
-        fs::write(&image, b"#!/bin/sh\nprintf '%s' \"$1\" > \"$0.args\"\n").unwrap();
-        fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
-        update_entry(&directory, Some(&image)).unwrap();
+        let executable = root.path().join("Moved Luksferatu");
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nprintf '%s' \"$1\" > \"$0.args\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        update_entry(&directory, Some(&executable)).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let entry = managed_entry(&text).unwrap();
         assert!(entry_enabled(&text).unwrap());
         assert_eq!(
             entry.value(GROUP, "Exec").unwrap().as_str(),
-            format!("\"{}\" --autostart", image.display())
+            format!("\"{}\" --autostart", executable.display())
         );
         assert_eq!(
             entry.string(GROUP, "TryExec").unwrap().as_str(),
-            image.to_str().unwrap()
+            executable.to_str().unwrap()
         );
         assert!(entry.boolean(GROUP, "X-XFCE-Autostart-Override").unwrap());
         assert!(!entry.boolean(GROUP, "DBusActivatable").unwrap());
@@ -362,7 +345,7 @@ mod tests {
         desktop
             .launch(&[], None::<&gtk::gio::AppLaunchContext>)
             .unwrap();
-        let output = root.path().join("Moved App.AppImage.args");
+        let output = root.path().join("Moved Luksferatu.args");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             if fs::read_to_string(&output).ok().as_deref() == Some("--autostart") {
@@ -374,34 +357,15 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        update_entry(&directory, Some(&image)).unwrap();
+        update_entry(&directory, Some(&executable)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
 
         fs::write(&path, "[Desktop Entry]\nExec=other\n").unwrap();
-        assert!(update_entry(&directory, Some(&image)).is_err());
+        assert!(update_entry(&directory, Some(&executable)).is_err());
         assert!(update_entry(&directory, None).is_err());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nExec=other\n"
         );
-    }
-
-    #[test]
-    fn appimage_autostart_resolves_the_original_even_when_launched_through_a_link() {
-        let root = tempfile::tempdir().unwrap();
-        let bundle = root.path().join(".mount_Luksferatu");
-        fs::create_dir(&bundle).unwrap();
-        let internal = bundle.join("luksferatu");
-        fs::write(&internal, b"temporary launcher").unwrap();
-        let image = root.path().join("Moved App.AppImage");
-        fs::write(&image, b"original executable").unwrap();
-        let alias = root.path().join("shortcut");
-        std::os::unix::fs::symlink(&image, &alias).unwrap();
-        assert_eq!(
-            persistent_image(Some(&alias), Some(&bundle)).unwrap(),
-            image
-        );
-        assert!(persistent_image(Some(&internal), Some(&bundle)).is_err());
-        assert!(persistent_image(None, Some(&bundle)).is_err());
     }
 }

@@ -5,17 +5,18 @@ on:
     branches:
       - main
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,7 +25,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libglib2.0-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libglib2.0-dev pkg-config desktop-file-utils
           version="$(cat packaging/rust-version)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
@@ -32,15 +33,19 @@ jobs:
       - name: Check and test
         run: |
           set -euo pipefail
-          test -f Cargo.lock
-          bash -n packaging/AppRun
-          bash -n packaging/build-appimage.sh
-          bash -n packaging/build-portable.sh
-          bash -n packaging/fetch-tools.sh
+          for script in packaging/*.sh packaging/native/*.sh; do
+            bash -n "$script"
+          done
+          desktop-file-validate data/io.github.h0ek.Luksferatu.desktop
           python3 -B -m unittest discover -s packaging -p 'test_*.py'
           cargo fmt --check
           cargo check --locked
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked
-          test "$(target/debug/luksferatu --version)" = "Luksferatu $(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml)"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          test "$(target/debug/luksferatu --version)" = "Luksferatu $version"
+      - name: Audit locked dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit

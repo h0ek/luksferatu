@@ -1,6 +1,0 @@
-ARG RUST_VERSION=1.100.0
-FROM docker.io/library/rust:${RUST_VERSION}-bookworm
-RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends libgtk-4-dev libglib2.0-dev libglib2.0-bin libgdk-pixbuf-2.0-dev libgdk-pixbuf2.0-bin librsvg2-common adwaita-icon-theme desktop-file-utils pkg-config patchelf file binutils python3 coreutils libfuse2 ca-certificates \
-    && rustup component add rust-src rust-docs

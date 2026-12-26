@@ -5,5 +5,5 @@ Comment=Create and manage encrypted LUKS images
 Exec=luksferatu
 Icon=io.github.h0ek.Luksferatu
 Terminal=false
-Categories=Utility;Security;
+Categories=System;Security;
 StartupNotify=true

@@ -1,11 +1,19 @@
 /target/
 /dist/
-/AppDir/
-/squashfs-root/
 /luksferatu-backup-*/
-/.luksferatu-update-*/
-/.luksferatu-recovery-*/
-*.AppImage
+/.luksferatu-*/
+/.agents/
+/.aws/
+/.codex/
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.iso
+*.raw
+*.qcow2
+*.o
+*.a
 *.img
 *.luks
 *.luks2
@@ -15,6 +23,11 @@
 *.p12
 *.pfx
 *.minisign.key
+*.minisign2.key
+*.minisig
+SHA256SUMS*
+*.sec
+*.header
 *.backup
 *.bak
 *.log
@@ -23,6 +36,7 @@
 !.env.example
 config.json
 *.swp
+*.tmp
 *~
 .DS_Store
 

@@ -44,6 +44,8 @@ To update, close Luksferatu completely, including its tray process, then downloa
 
 Create or import a container, then mount it with a passphrase or keyfile. Select **Unmount & lock** when finished. Use **LUKS** to manage credentials and header backups.
 
+If a mounted container shows **Unavailable** after restarting Luksferatu, select **Verify attachment**. Your desktop may ask you to authenticate again.
+
 - Automatic locking is best effort. Verify that sensitive containers are locked before suspending.
 - Keep independent backups, protect keyfiles and LUKS header backups, and test recovered containers in read-only mode.
 - Run Luksferatu as a regular user. Administrator authentication depends on the host's polkit policy.

@@ -827,10 +827,12 @@ fn render(ui: &Rc<Ui>) {
         ui.list.append(&empty);
     }
     for (index, profile) in profiles.into_iter().enumerate() {
-        let state = states
-            .get(index)
+        let observed = states.get(index);
+        let state = observed
             .cloned()
             .unwrap_or(State::Unknown("Waiting for status".into()));
+        let can_verify_attachment =
+            matches!(observed, Some(State::Unknown(_))) && profile.identity.is_some();
         let row = GtkBox::new(Orientation::Vertical, 8);
         margins(&row, 12);
         let title = Label::new(Some(&profile.name));
@@ -869,6 +871,12 @@ fn render(ui: &Rc<Ui>) {
         {
             let text = format!("{} · Check header backup", status.text());
             status.set_text(&text);
+        }
+        if can_verify_attachment {
+            status.set_text(&format!(
+                "{}\nIf the container is still mounted after restarting Luksferatu, select Verify attachment.",
+                status.text()
+            ));
         }
         let buttons = GtkBox::new(Orientation::Horizontal, 8);
         let mount = Button::with_label("Mount");
@@ -987,6 +995,22 @@ fn render(ui: &Rc<Ui>) {
         }
         for button in [&mount, &close, &open] {
             buttons.append(button);
+        }
+        if can_verify_attachment {
+            let verify = Button::with_label("Verify attachment");
+            verify.set_tooltip_text(Some(
+                "Check the existing attachment. UDisks2 may ask for authorization.",
+            ));
+            let target = ui.clone();
+            let item = profile.clone();
+            verify.connect_clicked(move |_| {
+                let item = item.clone();
+                operate(&target, "Verifying attachment…", move || {
+                    backend::verify_attachment(&item)?;
+                    Ok(None)
+                });
+            });
+            buttons.append(&verify);
         }
         for button in [&edit, &details, &remove] {
             actions.append(button);

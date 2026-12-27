@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use zbus::blocking::{connection::Builder, Connection, Proxy};
 use zbus::proxy::MethodFlags;
@@ -16,6 +17,7 @@ const SERVICE: &str = "org.freedesktop.UDisks2";
 const ROOT: &str = "/org/freedesktop/UDisks2";
 const MANAGER: &str = "/org/freedesktop/UDisks2/Manager";
 const PREFIX: &str = "org.freedesktop.UDisks2.";
+const AUTOCLEAR: u32 = 4;
 
 type Options<'a> = HashMap<&'a str, Value<'a>>;
 type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
@@ -173,12 +175,7 @@ fn kernel_loops() -> Result<HashMap<u64, PathBuf>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         }
-        let text = fs::read_to_string(entry.path().join("dev"))?;
-        let (major, minor) = text
-            .trim()
-            .split_once(':')
-            .context("Invalid kernel device number")?;
-        let number = libc::makedev(major.parse::<u32>()?, minor.parse::<u32>()?);
+        let number = sysfs_device_number(&entry.path().join("dev"))?;
         if result
             .insert(number, Path::new("/dev").join(name))
             .is_some()
@@ -197,6 +194,39 @@ fn block_number(interfaces: &HashMap<String, HashMap<String, OwnedValue>>) -> Re
         .context("Missing block device number")?
         .try_clone()?
         .try_into()?)
+}
+
+fn sysfs_device_number(path: &Path) -> Result<u64> {
+    let text = fs::read_to_string(path)?;
+    let (major, minor) = text
+        .trim()
+        .split_once(':')
+        .context("Invalid kernel device number")?;
+    Ok(libc::makedev(major.parse::<u32>()?, minor.parse::<u32>()?))
+}
+
+fn kernel_has_holder(number: u64, holder: u64) -> Result<bool> {
+    let directory = format!(
+        "/sys/dev/block/{}:{}/holders",
+        libc::major(number),
+        libc::minor(number)
+    );
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path().join("dev");
+        match sysfs_device_number(&path) {
+            Ok(observed) if observed == holder => return Ok(true),
+            Ok(_) => (),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn loop_inspection_options(interactive: bool) -> Options<'static> {
@@ -328,6 +358,7 @@ fn loop_inventory(
     interactive: bool,
     held: Option<&VerifiedLoop>,
 ) -> Result<LoopInventory> {
+    let mut retained = retained_loops().inspect(|entry| entry.check(objects));
     let kernel = kernel_loops()?;
     let mut blocks = HashMap::new();
     for (device, interfaces) in objects {
@@ -344,10 +375,13 @@ fn loop_inventory(
     for (&number, node) in devices {
         let block = blocks.get(&number);
         let object = block.map(|(device, _)| *device);
-        let info = match held.filter(|held| held.number == number) {
-            Some(held) => read_loop_info(&held.file, number),
-            None => loop_information(connection, object, node, number, interactive)
-                .map(|(info, _)| info),
+        let info = if let Some(held) = held.filter(|held| held.number == number) {
+            read_loop_info(&held.file, number)
+        } else {
+            inspect_or_open(retained.remove(&number), || {
+                loop_information(connection, object, node, number, interactive)
+                    .map(|(info, _)| info)
+            })
         };
         match info {
             Ok(info) => {
@@ -384,6 +418,13 @@ fn loop_inventory(
         bail!("The kernel loop inventory changed during inspection");
     }
     Ok(inventory)
+}
+
+fn inspect_or_open(
+    retained: Option<LoopInfo64>,
+    open: impl FnOnce() -> Result<LoopInfo64>,
+) -> Result<LoopInfo64> {
+    retained.map_or_else(open, Ok)
 }
 
 fn find_loop(
@@ -462,6 +503,19 @@ fn verify_backing(
     Ok(())
 }
 
+fn check_read_only_mapping(
+    connection: &Connection,
+    clear: &OwnedObjectPath,
+    profile: &Profile,
+) -> Result<()> {
+    if profile.read_only
+        && !proxy(connection, clear.as_str(), "Block")?.get_property::<bool>("ReadOnly")?
+    {
+        bail!("The existing mapping is writable but this container requires read-only access");
+    }
+    Ok(())
+}
+
 fn verify_mount_mapping(
     connection: &Connection,
     path: &Path,
@@ -525,18 +579,196 @@ struct VerifiedLoop {
     number: u64,
 }
 
-impl VerifiedLoop {
-    fn check(&self, path: &Path, identity: FileIdentity) -> Result<LoopInfo64> {
-        let info = read_loop_info(&self.file, self.number)?;
-        if FileIdentity::from_parts(info.device, info.inode) != identity
-            || info.offset != 0
-            || info.size_limit != 0
-            || FileIdentity::read(path)? != identity
+struct RetainedLoop {
+    held: VerifiedLoop,
+    image: PathBuf,
+    identity: FileIdentity,
+    object: OwnedObjectPath,
+    clear: OwnedObjectPath,
+    holder: u64,
+}
+
+impl RetainedLoop {
+    fn check(&self, objects: &Managed) -> Result<LoopInfo64> {
+        self.check_mapping(objects)?;
+        self.check_kernel()
+    }
+
+    fn check_mapping(&self, objects: &Managed) -> Result<()> {
+        check_loop_object(objects, &self.object, self.held.number, &self.image)?;
+        let properties = objects[&self.object]
+            .get("org.freedesktop.UDisks2.Encrypted")
+            .context("The retained loop has no encrypted interface")?;
+        let clear: OwnedObjectPath = properties
+            .get("CleartextDevice")
+            .context("Missing cleartext device")?
+            .try_clone()?
+            .try_into()?;
+        let clear_interfaces = objects
+            .get(&self.clear)
+            .context("The retained cleartext device disappeared")?;
+        let backing: OwnedObjectPath = clear_interfaces
+            .get("org.freedesktop.UDisks2.Block")
+            .and_then(|block| block.get("CryptoBackingDevice"))
+            .context("Missing encryption backing device")?
+            .try_clone()?
+            .try_into()?;
+        if clear != self.clear
+            || backing != self.object
+            || block_number(clear_interfaces)? != self.holder
         {
-            bail!("The kernel loop identity, image path or loop layout changed");
+            bail!("The retained encrypted mapping changed");
+        }
+        Ok(())
+    }
+
+    fn check_kernel(&self) -> Result<LoopInfo64> {
+        let info = read_loop_info(&self.held.file, self.held.number)?;
+        self.check_kernel_state(info, kernel_has_holder)
+    }
+
+    fn check_kernel_state(
+        &self,
+        info: LoopInfo64,
+        has_holder: impl FnOnce(u64, u64) -> Result<bool>,
+    ) -> Result<LoopInfo64> {
+        check_loop_binding(&info, &self.image, self.identity)?;
+        if info.flags & AUTOCLEAR == 0 || !has_holder(self.held.number, self.holder)? {
+            bail!("The retained loop lost autoclear or its kernel cleartext holder");
         }
         Ok(info)
     }
+}
+
+#[derive(Default)]
+struct RetainedLoops(HashMap<u64, RetainedLoop>);
+
+impl RetainedLoops {
+    fn inspect(
+        &mut self,
+        mut check: impl FnMut(&RetainedLoop) -> Result<LoopInfo64>,
+    ) -> HashMap<u64, LoopInfo64> {
+        let mut observed = HashMap::new();
+        self.0.retain(|number, entry| {
+            if let Ok(info) = check(entry) {
+                observed.insert(*number, info);
+                true
+            } else {
+                false
+            }
+        });
+        observed
+    }
+
+    fn verified(
+        &mut self,
+        number: u64,
+        check: impl FnOnce(&RetainedLoop) -> Result<LoopInfo64>,
+    ) -> Result<Option<VerifiedLoop>> {
+        let Some(entry) = self.0.get(&number) else {
+            return Ok(None);
+        };
+        if let Err(error) = check(entry) {
+            self.0.remove(&number);
+            return Err(error);
+        }
+        Ok(Some(VerifiedLoop {
+            number,
+            file: entry.held.file.try_clone()?,
+        }))
+    }
+
+    fn release(&mut self, held: VerifiedLoop) {
+        self.0.remove(&held.number);
+    }
+}
+
+static RETAINED_LOOPS: LazyLock<Mutex<RetainedLoops>> =
+    LazyLock::new(|| Mutex::new(RetainedLoops::default()));
+
+fn retained_loops() -> MutexGuard<'static, RetainedLoops> {
+    RETAINED_LOOPS.lock().unwrap_or_else(|error| {
+        let mut cache = error.into_inner();
+        cache.0.clear();
+        RETAINED_LOOPS.clear_poison();
+        cache
+    })
+}
+
+fn check_loop_object(
+    objects: &Managed,
+    device: &OwnedObjectPath,
+    number: u64,
+    path: &Path,
+) -> Result<()> {
+    let interfaces = objects
+        .get(device)
+        .context("The verified loop object disappeared")?;
+    let (owner, backing) = loop_properties(interfaces);
+    if block_number(interfaces)? != number
+        || owner != Some(unsafe { libc::geteuid() })
+        || backing != path
+    {
+        bail!("{device}: UDisks2 reports backing path {backing:?} and setup UID {owner:?}; these do not verify the expected image {path:?}");
+    }
+    Ok(())
+}
+
+fn remember_attachment(
+    objects: &Managed,
+    path: &Path,
+    identity: FileIdentity,
+    device: &OwnedObjectPath,
+    clear: &OwnedObjectPath,
+    holder: u64,
+    held: &VerifiedLoop,
+) -> Result<bool> {
+    if held.check(path, identity)?.flags & AUTOCLEAR == 0 {
+        return Ok(false);
+    }
+    let fd = held.file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let descriptor_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0
+        || flags & libc::O_ACCMODE != libc::O_RDONLY
+        || descriptor_flags < 0
+        || descriptor_flags & libc::FD_CLOEXEC == 0
+    {
+        bail!("The verified device descriptor is not read-only and close-on-exec");
+    }
+    let entry = RetainedLoop {
+        held: VerifiedLoop {
+            number: held.number,
+            file: held.file.try_clone()?,
+        },
+        image: path.to_owned(),
+        identity,
+        object: device.clone(),
+        clear: clear.clone(),
+        holder,
+    };
+    entry.check(objects)?;
+    retained_loops().0.insert(held.number, entry);
+    Ok(true)
+}
+
+impl VerifiedLoop {
+    fn check(&self, path: &Path, identity: FileIdentity) -> Result<LoopInfo64> {
+        let info = read_loop_info(&self.file, self.number)?;
+        check_loop_binding(&info, path, identity)?;
+        Ok(info)
+    }
+}
+
+fn check_loop_binding(info: &LoopInfo64, path: &Path, identity: FileIdentity) -> Result<()> {
+    if FileIdentity::from_parts(info.device, info.inode) != identity
+        || info.offset != 0
+        || info.size_limit != 0
+        || FileIdentity::read(path)? != identity
+    {
+        bail!("The kernel loop identity, image path or loop layout changed");
+    }
+    Ok(())
 }
 
 fn verified_loop(
@@ -555,20 +787,16 @@ fn verified_loop(
     let Some(node) = kernel.get(&number) else {
         return Ok(None);
     };
-    let (_, file) = loop_information(connection, Some(device), node, number, interactive)?;
-    let held = VerifiedLoop { file, number };
+    let cached = retained_loops().verified(number, |entry| entry.check(&objects));
+    let held = match cached {
+        Ok(Some(held)) => held,
+        Ok(None) | Err(_) => {
+            let (_, file) = loop_information(connection, Some(device), node, number, interactive)?;
+            VerifiedLoop { file, number }
+        }
+    };
     held.check(path, identity)?;
-    let fresh = managed(connection)?;
-    let interfaces = fresh
-        .get(device)
-        .context("The verified loop object disappeared")?;
-    let (owner, backing) = loop_properties(interfaces);
-    if block_number(interfaces)? != number
-        || owner != Some(unsafe { libc::geteuid() })
-        || backing != path
-    {
-        bail!("{device}: UDisks2 reports backing path {backing:?} and setup UID {owner:?}; these do not verify the expected image {path:?}");
-    }
+    check_loop_object(&managed(connection)?, device, number, path)?;
     Ok(Some(held))
 }
 
@@ -579,7 +807,6 @@ fn enable_autoclear(
     device: &OwnedObjectPath,
     held: &VerifiedLoop,
 ) -> Result<()> {
-    const AUTOCLEAR: u32 = 4;
     if held.check(path, identity)?.flags & AUTOCLEAR == 0 {
         proxy(connection, device.as_str(), "Loop")?
             .call::<_, _, ()>("SetAutoclear", &(true, close_options(true)))
@@ -672,10 +899,7 @@ fn close_loop_with_mode(
         storage_jobs_idle(connection, device, &no_clear)?;
         let fresh = managed(connection)?;
         blank_loop(fresh.get(device).context("Loop object disappeared")?)?;
-        held.check(path, identity)?;
-        detach(connection, device.as_str(), automatic)?;
-        drop(held);
-        return wait_detached(connection, path, identity, device, !automatic);
+        return finish_detach(connection, path, identity, device, held, automatic);
     }
     let clear = cleartext(connection, device.as_str())?;
     storage_jobs_idle(connection, device, &clear)?;
@@ -703,9 +927,22 @@ fn close_loop_with_mode(
         bail!("LUKS mapping is still unlocked");
     }
     storage_jobs_idle(connection, device, &current_clear)?;
-    held.check(path, identity)?;
-    detach(connection, device.as_str(), automatic)?;
-    drop(held);
+    finish_detach(connection, path, identity, device, held, automatic)
+}
+
+fn finish_detach(
+    connection: &Connection,
+    path: &Path,
+    identity: FileIdentity,
+    device: &OwnedObjectPath,
+    held: VerifiedLoop,
+    automatic: bool,
+) -> Result<()> {
+    let result = held
+        .check(path, identity)
+        .and_then(|_| detach(connection, device.as_str(), automatic));
+    retained_loops().release(held);
+    result?;
     wait_detached(connection, path, identity, device, !automatic)
 }
 
@@ -914,6 +1151,7 @@ fn profile_status(
     inventory: &LoopInventory,
     profile: &Profile,
     identity: FileIdentity,
+    retain: bool,
 ) -> Result<(State, Option<u64>)> {
     if FileIdentity::read(&profile.path)? != identity {
         return Ok((State::Changed, None));
@@ -935,22 +1173,43 @@ fn profile_status(
         return Ok((State::Locked, None));
     }
     verify_backing(connection, &device, &clear)?;
+    check_read_only_mapping(connection, &clear, profile)?;
+    let held = verified_loop(connection, &profile.path, identity, &device, false)?
+        .context("The verified loop disappeared while inspecting its mapping")?;
+    let holder: u64 = proxy(connection, clear.as_str(), "Block")?.get_property("DeviceNumber")?;
     let state = mounts(connection, clear.as_str())?
         .into_iter()
         .next()
         .map(State::Mounted)
         .unwrap_or(State::Unlocked);
-    let number = if profile.access_path.is_some() && matches!(state, State::Mounted(_)) {
-        proxy(connection, clear.as_str(), "Block")
-            .and_then(|block| Ok(block.get_property::<u64>("DeviceNumber")?))
-            .ok()
-    } else {
-        None
-    };
+    held.check(&profile.path, identity)?;
+    if cleartext(connection, device.as_str())? != clear || !kernel_has_holder(held.number, holder)?
+    {
+        bail!("The encrypted mapping changed while inspecting its mount");
+    }
+    if retain && !retained_loops().0.contains_key(&held.number) {
+        remember_attachment(
+            &managed(connection)?,
+            &profile.path,
+            identity,
+            &device,
+            &clear,
+            holder,
+            &held,
+        )?;
+    }
+    let number = matches!(state, State::Mounted(_)).then_some(holder);
     Ok((state, number))
 }
 
-fn status_records(profiles: &[Profile]) -> Vec<(State, Option<u64>)> {
+fn status_records(profiles: &[Profile], retain: bool) -> Vec<(State, Option<u64>)> {
+    if retain {
+        retained_loops().0.retain(|_, entry| {
+            profiles.iter().any(|profile| {
+                profile.path == entry.image && status_identity(profile).ok() == Some(entry.identity)
+            })
+        });
+    }
     let snapshot = std::cell::OnceCell::new();
     profiles
         .iter()
@@ -960,14 +1219,23 @@ fn status_records(profiles: &[Profile]) -> Vec<(State, Option<u64>)> {
                 Err(state) => return (state, None),
             };
             let result: &Result<_> = snapshot.get_or_init(|| {
-                let connection = read_connection()?;
-                let objects = managed(&connection)?;
+                let objects = (|| {
+                    let connection = read_connection()?;
+                    let objects = managed(&connection)?;
+                    Ok::<_, anyhow::Error>((connection, objects))
+                })();
+                if objects.is_err() && retain {
+                    retained_loops()
+                        .0
+                        .retain(|_, entry| entry.check_kernel().is_ok());
+                }
+                let (connection, objects) = objects?;
                 let inventory = loop_inventory(&connection, &objects, false, None)?;
                 Ok((connection, objects, inventory))
             });
             match result {
                 Ok((connection, objects, inventory)) => {
-                    profile_status(connection, objects, inventory, profile, identity)
+                    profile_status(connection, objects, inventory, profile, identity, retain)
                         .unwrap_or_else(|error| (State::Unknown(format!("{error:#}")), None))
                 }
                 Err(error) => (State::Unknown(format!("{error:#}")), None),
@@ -977,7 +1245,7 @@ fn status_records(profiles: &[Profile]) -> Vec<(State, Option<u64>)> {
 }
 
 pub fn statuses(profiles: &[Profile]) -> Vec<State> {
-    status_records(profiles)
+    status_records(profiles, false)
         .into_iter()
         .map(|(state, _)| state)
         .collect()
@@ -985,22 +1253,19 @@ pub fn statuses(profiles: &[Profile]) -> Vec<State> {
 
 pub fn statuses_with_access(profiles: &[Profile]) -> (Vec<State>, Vec<Option<String>>) {
     let lock = crate::access::guard();
-    let records = status_records(profiles);
+    let records = status_records(profiles, lock.is_ok());
     let mut warnings = Vec::with_capacity(profiles.len());
     for (profile, (state, device)) in profiles.iter().zip(&records) {
         let warning = profile.access_path.as_ref().and_then(|access| {
             let result = if lock.is_err() {
                 Err(anyhow!("Access path coordination failed"))
             } else {
-                match (state, device) {
-                    (State::Mounted(path), Some(number)) => {
-                        crate::access::publish(access, path, *number)
-                    }
-                    (State::Mounted(_), None) => crate::access::hide(access).and_then(|()| {
-                        Err(anyhow!("Mounted filesystem identity could not be verified"))
-                    }),
-                    _ => crate::access::hide_and_check(access),
-                }
+                sync_access(
+                    state,
+                    *device,
+                    |path, number| crate::access::publish(access, path, number),
+                    || crate::access::hide_and_check(access),
+                )
             };
             result.err().map(|error| format!("{error:#}"))
         });
@@ -1010,6 +1275,22 @@ pub fn statuses_with_access(profiles: &[Profile]) -> (Vec<State>, Vec<Option<Str
         records.into_iter().map(|(state, _)| state).collect(),
         warnings,
     )
+}
+
+fn sync_access(
+    state: &State,
+    device: Option<u64>,
+    publish: impl FnOnce(&Path, u64) -> Result<()>,
+    hide: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match (state, device) {
+        (State::Mounted(path), Some(number)) => publish(path, number),
+        (State::Mounted(_), None) => {
+            hide()?;
+            bail!("Mounted filesystem identity could not be verified");
+        }
+        _ => hide(),
+    }
 }
 
 pub fn prepare_access_change(
@@ -1022,6 +1303,44 @@ pub fn prepare_access_change(
         crate::access::hide(old)?;
     }
     desired.map(crate::access::create).transpose()
+}
+
+pub fn verify_attachment(profile: &Profile) -> Result<()> {
+    let _guard = crate::access::guard()?;
+    let (path, identity) = validated(profile)?;
+    let connection = Connection::system()?;
+    let objects = managed(&connection)?;
+    let mut candidates = objects.iter().filter(|(_, interfaces)| {
+        let (owner, backing) = loop_properties(interfaces);
+        owner == Some(unsafe { libc::geteuid() }) && backing == path
+    });
+    let (device, _) = candidates
+        .next()
+        .context("No UDisks2 attachment for this image was found. Refresh the container status.")?;
+    if candidates.next().is_some() {
+        bail!("Multiple UDisks2 attachments report this image. Inspect them in Disks before retrying.");
+    }
+    let held = verified_loop(&connection, &path, identity, device, true)?
+        .context("The attachment disappeared before it could be verified")?;
+    let clear = cleartext(&connection, device.as_str())?;
+    if clear.as_str() == "/" {
+        bail!("The attachment has no unlocked mapping. Use Unmount & lock to close it.");
+    }
+    verify_backing(&connection, device, &clear)?;
+    check_read_only_mapping(&connection, &clear, profile)?;
+    let holder: u64 = proxy(&connection, clear.as_str(), "Block")?.get_property("DeviceNumber")?;
+    if !remember_attachment(
+        &managed(&connection)?,
+        &path,
+        identity,
+        device,
+        &clear,
+        holder,
+        &held,
+    )? {
+        bail!("This attachment lacks kernel autoclear. Close it and mount it again to enable continuous verification.");
+    }
+    Ok(())
 }
 
 enum Credential {
@@ -1111,6 +1430,17 @@ fn mount_credential(profile: &Profile, credential: Credential) -> Result<()> {
             profile.read_only,
             &held,
         )?;
+        let holder: u64 =
+            proxy(&connection, clear.as_str(), "Block")?.get_property("DeviceNumber")?;
+        remember_attachment(
+            &managed(&connection)?,
+            &path,
+            identity,
+            &device,
+            &clear,
+            holder,
+            &held,
+        )?;
         let mut opts = options();
         if profile.read_only {
             opts.insert("options", Value::from("ro"));
@@ -1133,9 +1463,12 @@ fn mount_credential(profile: &Profile, credential: Credential) -> Result<()> {
             bail!("Mount could not be confirmed");
         }
         if let Some(access) = &profile.access_path {
-            let number: u64 =
+            let current: u64 =
                 proxy(&connection, clear.as_str(), "Block")?.get_property("DeviceNumber")?;
-            crate::access::publish(access, Path::new(&mounted), number)?;
+            if current != holder || !kernel_has_holder(held.number, holder)? {
+                bail!("The kernel cleartext holder changed while mounting");
+            }
+            crate::access::publish(access, Path::new(&mounted), holder)?;
         }
         Ok(())
     })();
@@ -1810,6 +2143,203 @@ mod tests {
         assert!(inventory.select(path, identity, true).unwrap().is_none());
         inventory.observed[0].identity = identity;
         assert!(inventory.select(path, identity, true).is_err());
+    }
+
+    fn retained_fixture(
+        root: &Path,
+        index: u32,
+    ) -> Result<(RetainedLoop, std::os::unix::net::UnixStream)> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let image = root.join(format!("image-{index}"));
+        File::create(&image)?;
+        let identity = FileIdentity::read(&image)?;
+        let (reader, observer) = UnixStream::pair()?;
+        observer.set_nonblocking(true)?;
+        Ok((
+            RetainedLoop {
+                held: VerifiedLoop {
+                    file: File::from(OwnedFd::from(reader)),
+                    number: libc::makedev(7, index),
+                },
+                image,
+                identity,
+                object: OwnedObjectPath::try_from(format!("{ROOT}/block_devices/loop{index}"))?,
+                clear: OwnedObjectPath::try_from(format!("{ROOT}/block_devices/dm_{index}"))?,
+                holder: libc::makedev(253, index),
+            },
+            observer,
+        ))
+    }
+
+    fn fixture_info(entry: &RetainedLoop) -> Result<LoopInfo64> {
+        let metadata = fs::metadata(&entry.image)?;
+        let mut info: LoopInfo64 = unsafe { std::mem::zeroed() };
+        info.device = metadata.dev();
+        info.inode = metadata.ino();
+        info.flags = AUTOCLEAR;
+        Ok(info)
+    }
+
+    #[test]
+    fn expired_or_revoked_open_authorization_does_not_invalidate_a_live_descriptor() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let (entry, _) = retained_fixture(fixture.path(), 0)?;
+        let number = entry.held.number;
+        let mut retained = RetainedLoops(HashMap::from([(number, entry)]));
+        for denial in ["NotAuthorizedCanObtain", "NotAuthorized"] {
+            let mut observed = retained
+                .inspect(|entry| entry.check_kernel_state(fixture_info(entry)?, |_, _| Ok(true)));
+            let open = || bail!("OpenDevice: {denial}");
+            assert!(inspect_or_open(None, open).is_err());
+            assert!(inspect_or_open(observed.remove(&number), open).is_ok());
+            let closing = retained.verified(number, |entry| {
+                entry.check_kernel_state(fixture_info(entry)?, |_, _| Ok(true))
+            })?;
+            assert!(closing.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_loop_and_missing_holder_do_not_pin_other_containers() -> Result<()> {
+        use std::io::Read;
+
+        for changed in ["inode", "layout", "holder", "autoclear", "ioctl"] {
+            let fixture = tempfile::tempdir()?;
+            let (stale, mut stale_peer) = retained_fixture(fixture.path(), 0)?;
+            let (live, mut live_peer) = retained_fixture(fixture.path(), 1)?;
+            let stale_number = stale.held.number;
+            let live_number = live.held.number;
+            let mut retained =
+                RetainedLoops(HashMap::from([(stale_number, stale), (live_number, live)]));
+            let observed = retained.inspect(|entry| {
+                let mut info = fixture_info(entry)?;
+                let stale = entry.held.number == stale_number;
+                if stale {
+                    match changed {
+                        "inode" => info.inode += 1,
+                        "layout" => info.offset = 4096,
+                        "autoclear" => info.flags = 0,
+                        "ioctl" => {
+                            return Err(std::io::Error::from_raw_os_error(libc::EPERM).into())
+                        }
+                        _ => (),
+                    }
+                }
+                entry.check_kernel_state(info, |_, _| Ok(!stale || changed != "holder"))
+            });
+            assert!(!observed.contains_key(&stale_number), "{changed}");
+            assert!(observed.contains_key(&live_number), "{changed}");
+            assert_eq!(stale_peer.read(&mut [0])?, 0, "{changed}");
+            assert_eq!(
+                live_peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+
+            let closing = retained
+                .verified(live_number, fixture_info)?
+                .context("The other loop's descriptor was discarded")?;
+            retained.release(closing);
+            assert_eq!(live_peer.read(&mut [0])?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_udisks_holder_invalidates_the_retained_mapping() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let (entry, _) = retained_fixture(fixture.path(), 0)?;
+        let path_value = |path: &OwnedObjectPath| OwnedValue::try_from(Value::from(path.clone()));
+        let owner = unsafe { libc::geteuid() };
+        let loop_properties = HashMap::from([
+            ("SetupByUID".into(), OwnedValue::from(owner)),
+            (
+                "BackingFile".into(),
+                OwnedValue::try_from(Value::from(
+                    entry.image.as_os_str().as_encoded_bytes().to_vec(),
+                ))?,
+            ),
+        ]);
+        let block = format!("{PREFIX}Block");
+        let mut objects = HashMap::from([
+            (
+                entry.object.clone(),
+                HashMap::from([
+                    (
+                        block.clone(),
+                        HashMap::from([(
+                            "DeviceNumber".into(),
+                            OwnedValue::from(entry.held.number),
+                        )]),
+                    ),
+                    (format!("{PREFIX}Loop"), loop_properties),
+                    (
+                        format!("{PREFIX}Encrypted"),
+                        HashMap::from([("CleartextDevice".into(), path_value(&entry.clear)?)]),
+                    ),
+                ]),
+            ),
+            (
+                entry.clear.clone(),
+                HashMap::from([(
+                    block.clone(),
+                    HashMap::from([
+                        ("DeviceNumber".into(), OwnedValue::from(entry.holder)),
+                        ("CryptoBackingDevice".into(), path_value(&entry.object)?),
+                    ]),
+                )]),
+            ),
+        ]);
+        entry.check_mapping(&objects)?;
+        objects
+            .get_mut(&entry.clear)
+            .unwrap()
+            .get_mut(&block)
+            .unwrap()
+            .insert("DeviceNumber".into(), OwnedValue::from(entry.holder + 1));
+        assert!(entry.check_mapping(&objects).is_err());
+        objects.remove(&entry.object);
+        assert!(entry.check_mapping(&objects).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_link_is_published_only_with_current_mount_evidence() -> Result<()> {
+        use std::cell::Cell;
+
+        let path = PathBuf::from("/test/mounted");
+        let published = Cell::new(false);
+        let state = State::Mounted(path.clone());
+        sync_access(
+            &state,
+            Some(42),
+            |mount, number| {
+                assert_eq!(mount, path);
+                assert_eq!(number, 42);
+                published.set(true);
+                Ok(())
+            },
+            || panic!("A verified mounted access path should remain available"),
+        )?;
+        assert!(published.get());
+
+        for state in [state, State::Unknown("OpenDevice: NotAuthorized".into())] {
+            published.set(true);
+            let result = sync_access(
+                &state,
+                None,
+                |_, _| panic!("An unverified mount directory must not be published"),
+                || {
+                    published.set(false);
+                    Ok(())
+                },
+            );
+            assert_eq!(result.is_err(), matches!(state, State::Mounted(_)));
+            assert!(!published.get());
+        }
+        Ok(())
     }
 
     struct MockBlock(File);

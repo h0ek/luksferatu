@@ -7,8 +7,7 @@ use std::fs::File;
 use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::Duration;
-use zbus::blocking::{connection::Builder, Proxy};
-use zbus::zvariant::OwnedFd;
+use zbus::{block_on, connection::Builder, OwnedFd, Proxy};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
@@ -241,21 +240,25 @@ async fn session_path(bus: &gio::DBusConnection) -> Option<ObjectPath> {
 }
 
 pub fn sleep_delay() -> Result<File> {
-    let connection = Builder::system()?
-        .method_timeout(Duration::from_secs(3))
-        .build()?;
-    let manager = Proxy::new(&connection, LOGIN, ROOT, MANAGER)?;
-    let fd: OwnedFd = manager
-        .call(
-            "Inhibit",
-            &(
-                "sleep",
-                "Luksferatu",
-                "Attempt to lock encrypted containers before sleep",
-                "delay",
-            ),
-        )
-        .context("Could not acquire the logind sleep delay inhibitor")?;
+    let fd: OwnedFd = block_on(async {
+        let connection = Builder::system()
+            .method_timeout(Duration::from_secs(3))
+            .build()
+            .await?;
+        Proxy::new(&connection, LOGIN, ROOT, MANAGER)
+            .await?
+            .call(
+                "Inhibit",
+                &(
+                    "sleep",
+                    "Luksferatu",
+                    "Attempt to lock encrypted containers before sleep",
+                    "delay",
+                ),
+            )
+            .await
+            .context("Could not acquire the logind sleep delay inhibitor")
+    })?;
     Ok(File::from(fd.as_fd().try_clone_to_owned()?))
 }
 

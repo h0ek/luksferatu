@@ -1,5 +1,6 @@
 use crate::config::{regular_file, AccessPath, FileIdentity, Profile};
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{de::DeserializeOwned, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd};
@@ -8,9 +9,12 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
-use zbus::blocking::{connection::Builder, Connection, Proxy};
 use zbus::proxy::MethodFlags;
-use zbus::zvariant::{Array, Fd, OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::wire::DynamicDeserialize;
+use zbus::{
+    block_on, connection::Builder, Array, Connection, DynamicType, Fd, OwnedFd, OwnedObjectPath,
+    OwnedVariant, Proxy, Type, Variant,
+};
 use zeroize::Zeroizing;
 
 const SERVICE: &str = "org.freedesktop.UDisks2";
@@ -19,8 +23,8 @@ const MANAGER: &str = "/org/freedesktop/UDisks2/Manager";
 const PREFIX: &str = "org.freedesktop.UDisks2.";
 const AUTOCLEAR: u32 = 4;
 
-type Options<'a> = HashMap<&'a str, Value<'a>>;
-type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+type Options<'a> = HashMap<&'a str, Variant<'a>>;
+type Managed = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -58,18 +62,40 @@ impl State {
 }
 
 fn read_connection() -> zbus::Result<Connection> {
-    Builder::system()?
-        .method_timeout(Duration::from_secs(8))
-        .build()
+    block_on(
+        Builder::system()
+            .method_timeout(Duration::from_secs(8))
+            .build(),
+    )
 }
 
-fn proxy<'a>(connection: &'a Connection, path: &'a str, interface: &str) -> Result<Proxy<'a>> {
-    Ok(Proxy::new(
+struct DeviceProxy<'a>(Proxy<'a>);
+
+impl DeviceProxy<'_> {
+    fn get_property<T: DeserializeOwned + Type>(&self, property: &str) -> zbus::Result<T> {
+        block_on(self.0.get_property(property))
+    }
+
+    fn call<B, R>(&self, method: &str, body: &B) -> zbus::Result<R>
+    where
+        B: Serialize + DynamicType,
+        R: for<'d> DynamicDeserialize<'d>,
+    {
+        block_on(self.0.call(method, body))
+    }
+}
+
+fn proxy<'a>(
+    connection: &'a Connection,
+    path: &'a str,
+    interface: &str,
+) -> Result<DeviceProxy<'a>> {
+    Ok(DeviceProxy(block_on(Proxy::new(
         connection,
         SERVICE,
         path,
         format!("{PREFIX}{interface}"),
-    )?)
+    ))?))
 }
 
 fn options() -> Options<'static> {
@@ -77,20 +103,24 @@ fn options() -> Options<'static> {
 }
 
 fn managed(connection: &Connection) -> Result<Managed> {
-    Ok(Proxy::new(
-        connection,
-        SERVICE,
-        ROOT,
-        "org.freedesktop.DBus.ObjectManager",
-    )?
-    .call("GetManagedObjects", &())?)
+    Ok(block_on(async {
+        Proxy::new(
+            connection,
+            SERVICE,
+            ROOT,
+            "org.freedesktop.DBus.ObjectManager",
+        )
+        .await?
+        .call("GetManagedObjects", &())
+        .await
+    })?)
 }
 
 fn attach(connection: &Connection, file: &File, read_only: bool) -> Result<OwnedObjectPath> {
     let manager = proxy(connection, MANAGER, "Manager")?;
     let mut opts = options();
-    opts.insert("read-only", Value::from(read_only));
-    opts.insert("no-part-scan", Value::from(true));
+    opts.insert("read-only", Variant::from(read_only));
+    opts.insert("no-part-scan", Variant::from(true));
     manager.call("LoopSetup", &(Fd::from(file), opts)).context(
         "UDisks2 LoopSetup did not return a confirmed device. Check whether a mapping was created before removing the image",
     )
@@ -99,13 +129,13 @@ fn attach(connection: &Connection, file: &File, read_only: bool) -> Result<Owned
 fn close_options(automatic: bool) -> Options<'static> {
     let mut opts = options();
     if automatic {
-        opts.insert("auth.no_user_interaction", Value::from(true));
+        opts.insert("auth.no_user_interaction", Variant::from(true));
     }
     opts
 }
 
 fn detach(connection: &Connection, path: &str, automatic: bool) -> Result<()> {
-    proxy(connection, path, "Loop")?.call::<_, _, ()>("Delete", &(close_options(automatic),))?;
+    proxy(connection, path, "Loop")?.call::<_, ()>("Delete", &(close_options(automatic),))?;
     Ok(())
 }
 
@@ -186,7 +216,7 @@ fn kernel_loops() -> Result<HashMap<u64, PathBuf>> {
     Ok(result)
 }
 
-fn block_number(interfaces: &HashMap<String, HashMap<String, OwnedValue>>) -> Result<u64> {
+fn block_number(interfaces: &HashMap<String, HashMap<String, OwnedVariant>>) -> Result<u64> {
     Ok(interfaces
         .get("org.freedesktop.UDisks2.Block")
         .context("Missing block interface")?
@@ -231,24 +261,23 @@ fn kernel_has_holder(number: u64, holder: u64) -> Result<bool> {
 
 fn loop_inspection_options(interactive: bool) -> Options<'static> {
     HashMap::from([
-        ("auth.no_user_interaction", Value::from(!interactive)),
-        ("flags", Value::from(libc::O_NONBLOCK | libc::O_CLOEXEC)),
+        ("auth.no_user_interaction", Variant::from(!interactive)),
+        ("flags", Variant::from(libc::O_NONBLOCK | libc::O_CLOEXEC)),
     ])
 }
 
 fn open_device(block: &Proxy<'_>, interactive: bool) -> Result<OwnedFd> {
     let flags = if interactive {
-        MethodFlags::AllowInteractiveAuth.into()
+        MethodFlags::ALLOW_INTERACTIVE_AUTH
     } else {
-        Default::default()
+        MethodFlags::empty()
     };
-    block
-        .call_with_flags(
-            "OpenDevice",
-            flags,
-            &("r", loop_inspection_options(interactive)),
-        )?
-        .context("UDisks2 OpenDevice returned no reply")
+    block_on(block.call_with_flags(
+        "OpenDevice",
+        flags,
+        &("r", loop_inspection_options(interactive)),
+    ))?
+    .context("UDisks2 OpenDevice returned no reply")
 }
 
 fn read_loop_info(file: &File, number: u64) -> Result<LoopInfo64> {
@@ -294,7 +323,7 @@ fn loop_information(
                 Some(false) => "org.freedesktop.udisks2.open-device",
                 None => "org.freedesktop.udisks2.open-device[-system]",
             };
-            let fd = open_device(&block, interactive).with_context(|| {
+            let fd = open_device(&block.0, interactive).with_context(|| {
                 format!(
                     "{} ({device}): direct open failed ({direct_error}); UDisks2 OpenDevice mode r, interaction {}, action {authorization}, caller {}",
                     node.display(),
@@ -309,7 +338,7 @@ fn loop_information(
 }
 
 fn loop_properties(
-    interfaces: &HashMap<String, HashMap<String, OwnedValue>>,
+    interfaces: &HashMap<String, HashMap<String, OwnedVariant>>,
 ) -> (Option<u32>, PathBuf) {
     let Some(properties) = interfaces.get("org.freedesktop.UDisks2.Loop") else {
         return (None, PathBuf::new());
@@ -398,14 +427,7 @@ fn loop_inventory(
                 });
             }
             Err(error) => {
-                let dismissed = error.chain().any(|cause| {
-                    matches!(
-                        cause.downcast_ref::<zbus::Error>(),
-                        Some(zbus::Error::MethodError(name, _, _))
-                            if name.as_str() == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
-                    )
-                });
-                if interactive && dismissed {
+                if interactive && authorization_dismissed(&error) {
                     return Err(error);
                 }
                 inventory
@@ -418,6 +440,16 @@ fn loop_inventory(
         bail!("The kernel loop inventory changed during inspection");
     }
     Ok(inventory)
+}
+
+fn authorization_dismissed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<zbus::Error>(),
+            Some(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+        )
+    })
 }
 
 fn inspect_or_open(
@@ -537,7 +569,7 @@ fn verify_mount_mapping(
     Ok(())
 }
 
-fn blank_loop(interfaces: &HashMap<String, HashMap<String, OwnedValue>>) -> Result<()> {
+fn blank_loop(interfaces: &HashMap<String, HashMap<String, OwnedVariant>>) -> Result<()> {
     for name in [
         "Encrypted",
         "Filesystem",
@@ -809,7 +841,7 @@ fn enable_autoclear(
 ) -> Result<()> {
     if held.check(path, identity)?.flags & AUTOCLEAR == 0 {
         proxy(connection, device.as_str(), "Loop")?
-            .call::<_, _, ()>("SetAutoclear", &(true, close_options(true)))
+            .call::<_, ()>("SetAutoclear", &(true, close_options(true)))
             .context("Enable automatic detachment for the verified loop")?;
     }
     if held.check(path, identity)?.flags & AUTOCLEAR == 0 {
@@ -908,7 +940,7 @@ fn close_loop_with_mode(
         if !mounts(connection, clear.as_str())?.is_empty() {
             held.check(path, identity)?;
             proxy(connection, clear.as_str(), "Filesystem")?
-                .call::<_, _, ()>("Unmount", &(close_options(automatic),))?;
+                .call::<_, ()>("Unmount", &(close_options(automatic),))?;
         }
         let current_clear = cleartext(connection, device.as_str())?;
         if current_clear.as_str() != "/" {
@@ -919,7 +951,7 @@ fn close_loop_with_mode(
             storage_jobs_idle(connection, device, &current_clear)?;
             held.check(path, identity)?;
             proxy(connection, device.as_str(), "Encrypted")?
-                .call::<_, _, ()>("Lock", &(close_options(automatic),))?;
+                .call::<_, ()>("Lock", &(close_options(automatic),))?;
         }
     }
     let current_clear = cleartext(connection, device.as_str())?;
@@ -967,7 +999,7 @@ pub fn verify(path: &Path) -> Result<(PathBuf, FileIdentity)> {
     if regular_file(&path)? != path || FileIdentity::read(&path)? != identity {
         bail!("Image changed during verification.");
     }
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     if current_loop(&connection, &path, identity, true)?.is_some() {
         bail!("Close the existing mapping before registering this image");
     }
@@ -1079,7 +1111,7 @@ pub fn complete_create(
     {
         bail!("The tracked creation image changed");
     }
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     if current_loop(&connection, &path, identity, true)
         .context("Creation preflight could not confirm detachment. No new loop was requested")?
         .is_some()
@@ -1102,11 +1134,10 @@ pub fn complete_create(
         verify_held_attachment(&connection, &path, identity, &device, &held)?;
         progress("Creating LUKS2 header and ext4 filesystem…");
         let mut opts = HashMap::new();
-        opts.insert("encrypt.type", Value::from("luks2"));
-        opts.insert("encrypt.passphrase", Value::from(secret.as_str()));
-        opts.insert("take-ownership", Value::from(true));
-        proxy(&connection, device.as_str(), "Block")?
-            .call::<_, _, ()>("Format", &("ext4", opts))?;
+        opts.insert("encrypt.type", Variant::from("luks2"));
+        opts.insert("encrypt.passphrase", Variant::from(secret.as_str()));
+        opts.insert("take-ownership", Variant::from(true));
+        proxy(&connection, device.as_str(), "Block")?.call::<_, ()>("Format", &("ext4", opts))?;
         Ok(())
     })();
     drop(secret);
@@ -1308,7 +1339,7 @@ pub fn prepare_access_change(
 pub fn verify_attachment(profile: &Profile) -> Result<()> {
     let _guard = crate::access::guard()?;
     let (path, identity) = validated(profile)?;
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     let objects = managed(&connection)?;
     let mut candidates = objects.iter().filter(|(_, interfaces)| {
         let (owner, backing) = loop_properties(interfaces);
@@ -1370,7 +1401,7 @@ fn mount_credential(profile: &Profile, credential: Credential) -> Result<()> {
         crate::access::hide_and_check(access)?;
     }
     let (path, identity) = validated(profile)?;
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     if matches!(&credential, Credential::Keyfile(_)) {
         let version: String = proxy(&connection, MANAGER, "Manager")?.get_property("Version")?;
         let version = semver::Version::parse(&version)
@@ -1408,14 +1439,14 @@ fn mount_credential(profile: &Profile, credential: Credential) -> Result<()> {
         }
         verify_held_attachment(&connection, &path, identity, &device, &held)?;
         let mut opts = options();
-        opts.insert("read-only", Value::from(profile.read_only));
+        opts.insert("read-only", Variant::from(profile.read_only));
         let clear: OwnedObjectPath = match &credential {
             Credential::Passphrase(secret) => proxy(&connection, device.as_str(), "Encrypted")?
                 .call("Unlock", &(secret.as_str(), opts))?,
             Credential::Keyfile(bytes) => {
                 opts.insert(
                     "keyfile_contents",
-                    Value::from(Array::from(bytes.as_slice())),
+                    Variant::from(Array::from(bytes.as_slice())),
                 );
                 proxy(&connection, device.as_str(), "Encrypted")?.call("Unlock", &("", opts))?
             }
@@ -1443,7 +1474,7 @@ fn mount_credential(profile: &Profile, credential: Credential) -> Result<()> {
         )?;
         let mut opts = options();
         if profile.read_only {
-            opts.insert("options", Value::from("ro"));
+            opts.insert("options", Variant::from("ro"));
         }
         let mounted: String =
             proxy(&connection, clear.as_str(), "Filesystem")?.call("Mount", &(opts,))?;
@@ -1523,7 +1554,7 @@ fn close_storage(profile: &Profile, automatic: bool) -> Result<()> {
     let connection = if automatic {
         read_connection()?
     } else {
-        Connection::system()?
+        block_on(Connection::system())?
     };
     let scan = |interactive| {
         loop_inventory(&connection, &managed(&connection)?, interactive, None)?
@@ -1630,7 +1661,7 @@ fn close_profiles(
 }
 
 pub(crate) fn expansion_supported() -> Result<()> {
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     let manager = proxy(&connection, MANAGER, "Manager")?;
     let (available, modes, missing): (bool, u64, String) = manager.call("CanResize", &("ext4",))?;
     if !available {
@@ -1730,7 +1761,7 @@ pub(crate) fn grow_expansion_copy(
     }
     expansion_supported()?;
     let (path, identity) = validated(profile)?;
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || FileIdentity::from_metadata(&metadata) != identity
@@ -1796,7 +1827,7 @@ pub(crate) fn grow_expansion_copy(
         storage_jobs_idle(&connection, &device, &clear)?;
         progress("Growing the unmounted ext4 filesystem…");
         resize_attempted = true;
-        filesystem.call::<_, _, ()>("Resize", &(0u64, options()))?;
+        filesystem.call::<_, ()>("Resize", &(0u64, options()))?;
         let after = expansion_mapping(&connection, &path, identity, &device, &clear, new_capacity)?;
         if !verified_growth(before, after, new_capacity) {
             bail!("The requested filesystem growth could not be verified.");
@@ -1853,7 +1884,7 @@ pub(crate) fn grow_expansion_copy(
 
 pub(crate) fn maintenance_closed(profile: &Profile) -> Result<()> {
     let (path, identity) = validated(profile)?;
-    let connection = Connection::system()?;
+    let connection = block_on(Connection::system())?;
     if current_loop(&connection, &path, identity, true)?.is_some() {
         bail!("Close the container before managing its LUKS header");
     }
@@ -2251,13 +2282,14 @@ mod tests {
     fn changed_udisks_holder_invalidates_the_retained_mapping() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let (entry, _) = retained_fixture(fixture.path(), 0)?;
-        let path_value = |path: &OwnedObjectPath| OwnedValue::try_from(Value::from(path.clone()));
+        let path_value =
+            |path: &OwnedObjectPath| OwnedVariant::try_from(Variant::from(path.clone()));
         let owner = unsafe { libc::geteuid() };
         let loop_properties = HashMap::from([
-            ("SetupByUID".into(), OwnedValue::from(owner)),
+            ("SetupByUID".into(), OwnedVariant::from(owner)),
             (
                 "BackingFile".into(),
-                OwnedValue::try_from(Value::from(
+                OwnedVariant::try_from(Variant::from(
                     entry.image.as_os_str().as_encoded_bytes().to_vec(),
                 ))?,
             ),
@@ -2271,7 +2303,7 @@ mod tests {
                         block.clone(),
                         HashMap::from([(
                             "DeviceNumber".into(),
-                            OwnedValue::from(entry.held.number),
+                            OwnedVariant::from(entry.held.number),
                         )]),
                     ),
                     (format!("{PREFIX}Loop"), loop_properties),
@@ -2286,7 +2318,7 @@ mod tests {
                 HashMap::from([(
                     block.clone(),
                     HashMap::from([
-                        ("DeviceNumber".into(), OwnedValue::from(entry.holder)),
+                        ("DeviceNumber".into(), OwnedVariant::from(entry.holder)),
                         ("CryptoBackingDevice".into(), path_value(&entry.object)?),
                     ]),
                 )]),
@@ -2298,7 +2330,7 @@ mod tests {
             .unwrap()
             .get_mut(&block)
             .unwrap()
-            .insert("DeviceNumber".into(), OwnedValue::from(entry.holder + 1));
+            .insert("DeviceNumber".into(), OwnedVariant::from(entry.holder + 1));
         assert!(entry.check_mapping(&objects).is_err());
         objects.remove(&entry.object);
         assert!(entry.check_mapping(&objects).is_err());
@@ -2342,23 +2374,33 @@ mod tests {
         Ok(())
     }
 
-    struct MockBlock(File);
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.freedesktop.UDisks2.Error")]
+    enum MockAuthorizationError {
+        NotAuthorizedCanObtain(String),
+        NotAuthorizedDismissed(String),
+    }
+
+    struct MockBlock {
+        file: File,
+        dismiss: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
 
     #[zbus::interface(name = "org.freedesktop.UDisks2.Block")]
     impl MockBlock {
         fn open_device(
             &self,
             mode: &str,
-            options: HashMap<String, OwnedValue>,
+            options: HashMap<String, OwnedVariant>,
             #[zbus(header)] header: zbus::message::Header<'_>,
-        ) -> zbus::fdo::Result<OwnedFd> {
+        ) -> std::result::Result<OwnedFd, MockAuthorizationError> {
             assert_eq!(mode, "r");
             let no_interaction = bool::try_from(&options["auth.no_user_interaction"]).unwrap();
             assert_eq!(
                 header
                     .primary()
                     .flags()
-                    .contains(zbus::message::Flags::AllowInteractiveAuth),
+                    .contains(zbus::message::Flags::ALLOW_INTERACTIVE_AUTH),
                 !no_interaction
             );
             assert_eq!(
@@ -2366,49 +2408,74 @@ mod tests {
                 libc::O_NONBLOCK | libc::O_CLOEXEC
             );
             if no_interaction {
-                Err(zbus::fdo::Error::AccessDenied("Simulated challenge".into()))
+                Err(MockAuthorizationError::NotAuthorizedCanObtain(
+                    "Simulated challenge".into(),
+                ))
+            } else if self.dismiss.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(MockAuthorizationError::NotAuthorizedDismissed(
+                    "Simulated dismissal".into(),
+                ))
             } else {
-                Ok(OwnedFd::from(self.0.as_fd().try_clone_to_owned().unwrap()))
+                Ok(OwnedFd::from(
+                    self.file.as_fd().try_clone_to_owned().unwrap(),
+                ))
             }
         }
     }
 
     #[test]
     fn open_device_sends_authorization_options_and_rejects_a_nonblock_fd() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
         let (client, server) = zbus::connection::socket::Channel::pair();
         let guid = zbus::Guid::generate();
         let fixture = tempfile::tempfile().unwrap();
         let path = "/org/freedesktop/UDisks2/block_devices/loop0";
-        let _server = Builder::authenticated_socket(server, guid.clone())
-            .unwrap()
-            .p2p()
-            .serve_at(path, MockBlock(fixture))
-            .unwrap()
-            .build()
-            .unwrap();
-        let connection = Builder::authenticated_socket(client, guid)
-            .unwrap()
-            .p2p()
-            .method_timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let block = zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&connection)
-            .destination(SERVICE)
-            .unwrap()
-            .path(path)
-            .unwrap()
-            .interface("org.freedesktop.UDisks2.Block")
-            .unwrap()
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .unwrap();
-        assert!(open_device(&block, false).is_err());
+        let dismiss = Arc::new(AtomicBool::new(false));
+        let (_server, block) = block_on(async {
+            let server = Builder::authenticated_socket(server, guid.clone())
+                .p2p()
+                .serve_at(
+                    path,
+                    MockBlock {
+                        file: fixture,
+                        dismiss: dismiss.clone(),
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+            let connection = Builder::authenticated_socket(client, guid)
+                .p2p()
+                .method_timeout(Duration::from_secs(3))
+                .build()
+                .await
+                .unwrap();
+            let block = zbus::proxy::Builder::<Proxy<'_>>::new(&connection)
+                .destination(SERVICE)
+                .path(path)
+                .interface("org.freedesktop.UDisks2.Block")
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            (server, block)
+        });
+        let denied = open_device(&block, false).unwrap_err();
+        assert!(!authorization_dismissed(&denied));
         let fd = open_device(&block, true).unwrap();
         let file = File::from(fd.as_fd().try_clone_to_owned().unwrap());
         let error = read_loop_info(&file, libc::makedev(7, 0)).err().unwrap();
         assert!(error
             .to_string()
             .contains("does not match the kernel device"));
+        dismiss.store(true, Ordering::Relaxed);
+        assert!(authorization_dismissed(
+            &open_device(&block, true).unwrap_err()
+        ));
     }
 
     #[test]
@@ -2465,7 +2532,7 @@ mod tests {
     #[test]
     fn keyfile_option_is_a_binary_dbus_array() {
         let bytes = [0u8, 255, 10, 128];
-        let value = Value::from(Array::from(&bytes[..]));
+        let value = Variant::from(Array::from(&bytes[..]));
         assert_eq!(value.value_signature().to_string(), "ay");
     }
 
@@ -2476,7 +2543,7 @@ mod tests {
         assert!(manual.is_empty());
         assert!(matches!(
             automatic.get("auth.no_user_interaction"),
-            Some(Value::Bool(true))
+            Some(Variant::Bool(true))
         ));
         assert!(!automatic.contains_key("force"));
     }

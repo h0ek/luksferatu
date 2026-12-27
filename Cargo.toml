@@ -7,8 +7,8 @@ description = "Manage encrypted LUKS container files on Linux"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9" }
-zbus = "5"
-ksni = { version = "0.3", features = ["blocking"] }
+zbus = { version = "6.9.0", default-features = false, features = ["proxy", "tokio-multithread"] }
+ksni = { version = "0.4.0", features = ["blocking"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
@@ -18,7 +18,7 @@ tempfile = "3"
 anyhow = "1"
 
 [dev-dependencies]
-zbus = { version = "5", features = ["p2p"] }
+zbus = { version = "6.9.0", default-features = false, features = ["p2p", "service"] }
 
 [profile.release]
 strip = true

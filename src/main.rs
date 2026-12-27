@@ -201,7 +201,7 @@ fn has_tray(ui: &Ui) -> bool {
             .tray
             .borrow()
             .as_ref()
-            .is_some_and(|handle| !handle.is_closed())
+            .is_some_and(|handle| !handle.is_stopped())
 }
 
 fn sync_tray(ui: &Rc<Ui>) {
@@ -211,7 +211,7 @@ fn sync_tray(ui: &Rc<Ui>) {
             .tray
             .borrow()
             .as_ref()
-            .is_none_or(|handle| handle.is_closed())
+            .is_none_or(|handle| handle.is_stopped())
     {
         *ui.tray.borrow_mut() = tray::start(ui.tray_sender.clone());
     } else if !enabled {

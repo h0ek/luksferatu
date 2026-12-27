@@ -2,7 +2,7 @@ use crate::backend::State;
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 use std::sync::mpsc::Sender;
-use zbus::blocking::{connection::Builder, Proxy};
+use zbus::{block_on, connection::Builder, Proxy};
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -87,14 +87,14 @@ impl ksni::Tray for ContainerTray {
             data: self.status.pixels().to_vec(),
         }]
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.sender.send(Action::Show);
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             StandardItem {
                 label: "Open Luksferatu".into(),
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     let _ = tray.sender.send(Action::Show);
                 }),
                 ..Default::default()
@@ -103,7 +103,7 @@ impl ksni::Tray for ContainerTray {
             StandardItem {
                 label: "Lock all containers".into(),
                 enabled: self.can_lock,
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     let _ = tray.sender.send(Action::LockAll);
                 }),
                 ..Default::default()
@@ -111,7 +111,7 @@ impl ksni::Tray for ContainerTray {
             .into(),
             StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(|tray: &mut Self| {
+                activate: Box::new(|tray: &mut Self, _| {
                     let _ = tray.sender.send(Action::Quit);
                 }),
                 ..Default::default()
@@ -122,25 +122,22 @@ impl ksni::Tray for ContainerTray {
 }
 
 pub fn available() -> bool {
-    Builder::session()
-        .and_then(|builder| {
-            builder
-                .method_timeout(std::time::Duration::from_secs(5))
-                .build()
-        })
-        .ok()
-        .and_then(|c| {
-            Proxy::new(
-                &c,
-                "org.kde.StatusNotifierWatcher",
-                "/StatusNotifierWatcher",
-                "org.kde.StatusNotifierWatcher",
-            )
-            .ok()?
-            .get_property::<bool>("IsStatusNotifierHostRegistered")
-            .ok()
-        })
-        .unwrap_or(false)
+    block_on(async {
+        let connection = Builder::session()
+            .method_timeout(std::time::Duration::from_secs(5))
+            .build()
+            .await?;
+        Proxy::new(
+            &connection,
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.kde.StatusNotifierWatcher",
+        )
+        .await?
+        .get_property::<bool>("IsStatusNotifierHostRegistered")
+        .await
+    })
+    .unwrap_or(false)
 }
 
 pub fn start(sender: Sender<Action>) -> Option<Handle<ContainerTray>> {
@@ -156,7 +153,34 @@ pub fn start(sender: Sender<Action>) -> Option<Handle<ContainerTray>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ksni::Tray;
     use std::path::PathBuf;
+
+    #[test]
+    fn tray_menu_dispatches_actions_with_or_without_activation_token() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut tray = ContainerTray {
+            status: Status::Closed,
+            can_lock: false,
+            sender,
+        };
+        assert!(matches!(&tray.menu()[1], MenuItem::Standard(lock) if !lock.enabled));
+
+        tray.can_lock = true;
+        let menu = tray.menu();
+        let [MenuItem::Standard(open), MenuItem::Standard(lock), MenuItem::Standard(quit)] =
+            menu.as_slice()
+        else {
+            panic!("expected three standard menu items");
+        };
+        assert!(lock.enabled);
+        (open.activate)(&mut tray, Some("activation-token".into()));
+        (lock.activate)(&mut tray, None);
+        (quit.activate)(&mut tray, None);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Show)));
+        assert!(matches!(receiver.try_recv(), Ok(Action::LockAll)));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Quit)));
+    }
 
     #[test]
     fn tray_status_prioritizes_uncertain_and_unmounted_states() {
